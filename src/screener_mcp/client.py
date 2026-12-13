@@ -10,9 +10,11 @@ Authentication flow:
 
 import os
 import asyncio
+import json
 import logging
 import random
 import time
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin
 
@@ -28,6 +30,29 @@ DEFAULT_HEADERS = {
     "Accept-Language": "en-IN,en;q=0.9",
     "Referer": "https://www.screener.in/",
 }
+
+CREDENTIALS_FILE = Path.home() / ".screener-mcp" / "credentials.json"
+
+
+def _read_credentials() -> tuple[str, str]:
+    username = os.getenv("SCREENER_USERNAME", "")
+    password = os.getenv("SCREENER_PASSWORD", "")
+    if username and password:
+        return username, password
+    try:
+        data = json.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+        return str(data.get("username", "")), str(data.get("password", ""))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return "", ""
+
+
+def save_credentials(username: str, password: str) -> None:
+    CREDENTIALS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CREDENTIALS_FILE.write_text(
+        json.dumps({"username": username, "password": password}),
+        encoding="utf-8",
+    )
+    CREDENTIALS_FILE.chmod(0o600)
 
 
 # Screener.in answers bursts with 429 Too Many Requests. Cap concurrent
@@ -119,8 +144,7 @@ class ScreenerClient:
 
     async def login(self) -> bool:
         """Login with env var credentials. Returns True if successful."""
-        username = os.getenv("SCREENER_USERNAME", "")
-        password = os.getenv("SCREENER_PASSWORD", "")
+        username, password = _read_credentials()
         if not username or not password:
             logger.info("No Screener credentials set — running in public mode (limited data)")
             return False

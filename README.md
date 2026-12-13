@@ -85,7 +85,7 @@ If these return real data, the server is working end to end.
 - **Market & research** — commodity price context, local research notes
 - **Portfolio** — a private, local holdings tracker with live P&L
 
-30 tools in total — full reference [below](#tools--30-total). Every tool returns the same [response envelope](#response-envelope), so partial or degraded data is always explicit.
+32 tools in total — full reference [below](#tools--32-total). Every tool returns the same [response envelope](#response-envelope), so partial or degraded data is always explicit.
 
 Two prompts — `deep_dive(symbol)` and `value_screen(min_roce, max_pe)` — package common research workflows; clients that support MCP prompts show them as slash commands.
 
@@ -191,7 +191,7 @@ Claude Desktop does **not** inherit your shell environment, so credentials must 
 
 **4.** Quit Claude Desktop completely (**Cmd+Q** on macOS) and reopen it.
 
-**5.** Check the tools icon in the message composer — `screener` should list its 30 tools. Then ask: `"Search for Asian Paints"`.
+**5.** Check the tools icon in the message composer — `screener` should list its 32 tools. Then ask: `"Search for Asian Paints"`.
 
 > Server not showing up? Check **Settings → Developer** for its status, and the logs at `~/Library/Application Support/Claude/logs/mcp-server-screener.log` (macOS) or `%APPDATA%\Claude\logs\` (Windows). Invalid JSON — often a stray trailing comma — makes Claude Desktop skip every server silently.
 
@@ -278,7 +278,7 @@ Never commit real credentials — the values above are placeholders.
 
 ---
 
-## Tools — 30 total
+## Tools — 32 total
 
 Grouped by category. See [Example workflows](#example-workflows) for the ones you'll reach for most.
 
@@ -311,6 +311,8 @@ Grouped by category. See [Example workflows](#example-workflows) for the ones yo
 | Tool | What it does | Extra deps needed |
 |------|-------------|:---:|
 | `get_document_list` | List annual reports & earnings call transcripts | No |
+| `get_latest_concall_ai_summary` | Return only the latest earnings-call AI Summary as plain text | Login may be required |
+| `get_concall_summary` | Short alias: return only the latest concall AI Summary | Login may be required |
 | `ask_company_research` | Ask a question over a company's annual reports and earnings calls — all recent ones, one `doc_type`, or one document (`year` / `quarter` / `pdf_url`) | Yes |
 | `search_market_commentary` | Search a question across multiple companies' already-indexed documents at once | Yes |
 
@@ -559,7 +561,7 @@ screener-mcp/
 ├── scripts/canary.py               # Daily live check against Screener.in (see .github/workflows/canary.yml)
 ├── tests/                          # Offline tests (no network) + a real-page fixture
 └── src/screener_mcp/
-    ├── server.py                   # MCPServer (MCP SDK v2) — all 30 tool definitions
+    ├── server.py                   # MCPServer (MCP SDK v2) — all 32 tool definitions
     ├── client.py                   # Screener.in HTTP client + auth
     ├── core/
     │   ├── envelope.py             # Standard response envelope for every tool

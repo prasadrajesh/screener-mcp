@@ -7,9 +7,12 @@ questions via semantic search (RAG: chromadb + sentence-transformers).
 
 import logging
 import re
+from urllib.parse import urljoin
 
+import httpx
 from bs4 import BeautifulSoup
 
+from ..client import BASE_URL, get_client
 from ..core.company_page import fetch_company_page
 from ..core.envelope import ToolError, ToolResult
 from ..core.nse_client import NSEError, get_nse_client
@@ -84,6 +87,8 @@ def _parse_earnings_calls(html: str) -> list[dict]:
     "concalls"/"transcripts" element id — each entry is an `<li>` whose first
     text node is a "Mon YYYY" period label (not a proper "Q_FY__" quarter),
     followed by chip links ("Transcript", "AI Summary", "PPT", "REC").
+    Recording-only calls may not have a transcript PDF, but they can still
+    have an AI Summary URL.
     """
     soup = BeautifulSoup(html, "lxml")
     transcripts = []
@@ -98,22 +103,155 @@ def _parse_earnings_calls(html: str) -> list[dict]:
             (a for a in li.find_all("a", href=True) if "transcript" in a.get_text(strip=True).lower()),
             None,
         )
-        if not link:
+        summary = next(
+            (
+                button for button in li.find_all("button", attrs={"data-url": True})
+                if "ai summary" in button.get_text(" ", strip=True).lower()
+            ),
+            None,
+        )
+        if not link and not summary:
             continue
-        href = link["href"]
+
         # The period label is the <li>'s leading text, before the chip links.
-        period = re.sub(r"\s+", " ", li.get_text(" ", strip=True)).split(" Transcript")[0].strip()
+        period_node = li.find("div", class_=re.compile(r"(?:^|\s)ink-600(?:\s|$)"))
+        period = period_node.get_text(" ", strip=True) if period_node else ""
+        if not period:
+            period = re.sub(r"\s+", " ", li.get_text(" ", strip=True)).split(" Transcript")[0].strip()
+
         quarter = re.search(r"Q[1-4]\s*FY?\s*\d{2,4}", period, re.I)
-        url = href if href.startswith("http") else f"https://www.screener.in{href}"
+        url = None
+        if link:
+            href = link["href"]
+            url = href if href.startswith("http") else f"https://www.screener.in{href}"
+        ai_summary_url = summary["data-url"].strip() if summary else None
         transcripts.append({
             "quarter": quarter.group().upper().replace(" ", "") if quarter else period or "Unknown",
             "title": f"Earnings Call Transcript — {period}" if period else "Earnings Call Transcript",
             "url": url,
+            "ai_summary_url": ai_summary_url,
             "type": "earnings_call",
             "source": "screener",
         })
 
+    month_numbers = {
+        "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+        "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+    }
+
+    def period_key(call: dict) -> tuple[int, int, int]:
+        period = str(call.get("quarter") or "")
+        match = re.search(r"([A-Za-z]{3})\s+(20\d{2})", period)
+        if not match:
+            return (0, 0, 0)
+        month = month_numbers.get(match.group(1).upper(), 0)
+        year = int(match.group(2))
+        return (year, month, 1)
+
+    transcripts.sort(key=period_key, reverse=True)
     return transcripts
+
+
+def _render_concall_summary(node) -> str:
+    """Render the Screener summary article as plain, Markdown-style text."""
+    lines = []
+
+    def inline_markdown(element) -> str:
+        parts = []
+        for child in element.children:
+            if getattr(child, "name", None) is None:
+                parts.append(str(child))
+                continue
+            if child.name in {"ul", "ol"}:
+                continue
+            if child.name == "br":
+                parts.append("\n")
+                continue
+            text = inline_markdown(child)
+            if child.name == "strong":
+                text = f"**{text.strip()}**" if text.strip() else ""
+            elif child.name == "em":
+                text = f"*{text.strip()}*" if text.strip() else ""
+            parts.append(text)
+        return re.sub(r"[ \t]+", " ", "".join(parts)).strip()
+
+    def render(element, depth=0):
+        if getattr(element, "name", None) is None:
+            text = str(element).strip()
+            if text:
+                lines.append(text)
+            return
+
+        name = element.name.lower()
+        if name in {"script", "style", "nav", "footer"}:
+            return
+        if name == "h1":
+            text = element.get_text(" ", strip=True)
+            if text:
+                lines.append(f"{'#' if depth == 0 else '##'} {text}")
+            return
+        if name in {"h2", "h3"}:
+            text = element.get_text(" ", strip=True)
+            if text:
+                lines.append(f"## {text}")
+            return
+        if name == "p":
+            text = inline_markdown(element)
+            if text:
+                lines.append(text)
+            return
+        if name == "li":
+            text = inline_markdown(element)
+            if text:
+                lines.append(f"{'  ' * depth}- {text}")
+            for child in element.find_all(["ul", "ol"], recursive=False):
+                render(child, depth + 1)
+            return
+        if name in {"ul", "ol"}:
+            for child in element.find_all("li", recursive=False):
+                render(child, depth)
+            return
+        if name == "hr":
+            lines.extend(["", "---", ""])
+            return
+        for child in element.children:
+            render(child, depth)
+
+    render(node)
+    summary = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    summary = re.sub(r"\n{2}(---)\n{2}", r"\n\n---\n\n", summary)
+    summary = summary.replace("“ ", "“").replace(" ”", "”")
+    summary = re.sub(r"\s+([,.%)])", r"\1", summary)
+    summary = summary.replace("( ", "(")
+    return summary
+
+
+def _parse_concall_ai_summary(html: str) -> dict:
+    """Extract only the human-readable AI summary from a Screener concall page."""
+    soup = BeautifulSoup(html, "lxml")
+    page_title = soup.find("h1", class_=re.compile(r"(?:^|\s)h2(?:\s|$)"))
+    title = page_title.get_text(" ", strip=True) if page_title else ""
+    article = soup.find("article")
+    summary = _render_concall_summary(article) if article else ""
+    return {"title": title or "Concall AI Summary", "summary": summary}
+
+
+def _normalize_concall_summary_url(summary_url: str) -> str:
+    value = (summary_url or "").strip()
+    if re.fullmatch(r"/concalls/summary/\d+/?", value):
+        return urljoin(BASE_URL, value)
+    if re.fullmatch(r"https://(?:www\.)?screener\.in/concalls/summary/\d+/?", value):
+        return value.replace("https://screener.in/", "https://www.screener.in/")
+    raise ToolError("summary_url must be a Screener.in concall summary URL or /concalls/summary/<id>/ path.",
+                     "invalid_input")
+
+
+async def _fetch_concall_ai_summary(summary_url: str) -> dict:
+    url = _normalize_concall_summary_url(summary_url)
+    client = await get_client()
+    html = await client.get_html(url)
+    parsed = _parse_concall_ai_summary(html)
+    return {"url": url, **parsed}
 
 
 def _freshness_warnings(label: str, status: dict) -> list[str]:
@@ -164,6 +302,10 @@ async def get_document_list(symbol: str) -> ToolResult:
     reports = await _annual_reports(page, nse_warnings)
     warnings = list(page.warnings) + nse_warnings
     calls = _parse_earnings_calls(page.html)
+    latest_ai_summary_url = next(
+        (c["ai_summary_url"] for c in calls if c.get("ai_summary_url")),
+        None,
+    )
 
     if not reports:
         warnings.append("No annual reports found via Screener.in or NSE — check the company's investor relations page.")
@@ -180,8 +322,15 @@ async def get_document_list(symbol: str) -> ToolResult:
                  "source": r.get("source") or r.get("exchange")}
                 for r in reports
             ],
+            "latest_ai_summary_url": latest_ai_summary_url,
             "earnings_calls": [
-                {"quarter": c.get("quarter"), "title": c.get("title"), "url": c.get("url")} for c in calls
+                {
+                    "quarter": c.get("quarter"),
+                    "title": c.get("title"),
+                    "url": c.get("url"),
+                    "ai_summary_url": c.get("ai_summary_url"),
+                }
+                for c in calls
             ],
             "next_step": ("ask_company_research(symbol, question) searches them all; add year=2025 or "
                           "quarter='Q1FY26' for one document, or pdf_url for a link you already have."),
@@ -193,13 +342,43 @@ async def get_document_list(symbol: str) -> ToolResult:
     )
 
 
+async def get_latest_concall_ai_summary(symbol: str) -> ToolResult:
+    """Return only the latest earnings-call AI summary for a company."""
+    page = await fetch_company_page(symbol, "consolidated")
+    calls = _parse_earnings_calls(page.html)
+    latest_url = next((call["ai_summary_url"] for call in calls if call.get("ai_summary_url")), None)
+    if not latest_url:
+        raise ToolError(
+            f"No AI Summary is listed for the latest earnings call of {page.symbol}.",
+            "not_found",
+        )
+
+    try:
+        summary = await _fetch_concall_ai_summary(latest_url)
+    except (httpx.HTTPError, PermissionError) as e:
+        raise ToolError(
+            f"Could not fetch the latest concall AI summary: {e}",
+            "login_required" if isinstance(e, PermissionError) else "document_error",
+            hint="Run `screener-mcp login` or set SCREENER_USERNAME and SCREENER_PASSWORD.",
+        ) from None
+
+    if not summary.get("summary"):
+        raise ToolError(
+            f"No AI summary text was found at {summary['url']}.",
+            "not_found",
+        )
+    return ToolResult(
+        data={
+            "summary": summary["summary"],
+        },
+        warnings=list(page.warnings),
+        meta=page.meta,
+    )
+
+
 _FY_QUARTER_RE = re.compile(r"^Q([1-4])FY(\d{2,4})$")
-# Indian fiscal year FY25 = Apr 2024-Mar 2025. Concalls follow quarter-end by
-# ~2-6 weeks: Q1 (Apr-Jun) -> Jul, Q2 (Jul-Sep) -> Oct, both in the FY's
-# *start* calendar year; Q3 (Oct-Dec) -> Jan, Q4 (Jan-Mar) -> Apr/May, both
-# in the FY's *end* calendar year. Screener labels transcripts with a plain
-# "Mon YYYY" (e.g. "Jul 2024"), not a fiscal-quarter string — this bridges
-# a "Q1FY25"-style request to that label.
+# Screener labels transcript periods as "Mon YYYY"; this only bridges explicit
+# fiscal-quarter requests to those labels.
 _QUARTER_END_MONTHS = {
     "1": ("JUL", "start"), "2": ("OCT", "start"),
     "3": ("JAN", "end"), "4": ("APR", "end"),
@@ -277,6 +456,8 @@ async def _resolve_documents(page, doc_type: str, year: int, quarter: str, pdf_u
         else:
             calls = calls[:max_earnings_calls]
         for c in calls:
+            if not c.get("url"):
+                continue
             docs.append({"doc_type": "earnings_call", "label": c.get("quarter", "Unknown").upper().replace(" ", ""),
                          "url": c["url"]})
     return docs

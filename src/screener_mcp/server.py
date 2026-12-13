@@ -1,7 +1,7 @@
 """
 Screener.in MCP Server — Indian Stock Research Assistant
 
-Tools exposed to Claude (30 total):
+Tools exposed to Claude (32 total):
   search_company              — find a company by name or symbol
   get_company_overview        — key ratios, about, price data
   get_financials              — P&L / Balance Sheet / Cash Flow / Ratios history (incl. P/E, P/B, ROE, D/E)
@@ -21,6 +21,8 @@ Tools exposed to Claude (30 total):
   get_full_analysis           — ALL data for deep-dive reasoning
   analyze_red_flags           — rule-based red-flag checks over the full history
   get_document_list           — list annual reports and earnings call transcripts
+  get_latest_concall_ai_summary — latest earnings-call AI summary as plain text
+  get_concall_summary         — short alias for the latest earnings-call AI summary
   ask_company_research        — semantic search over annual reports / earnings calls (all, one type, or one document)
   search_market_commentary    — semantic search for a question across multiple companies' indexed documents
   get_company_announcements   — NSE corporate announcements, incl. credit and ESG rating actions
@@ -53,12 +55,16 @@ Run:
 """
 
 import asyncio
-import httpx
+import argparse
+import getpass
 import os
 import re
-from typing import Any
-from pathlib import Path
+import sys
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
+from pathlib import Path
+from typing import Any
+
+import httpx
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import Icon, InputRequiredResult, ToolAnnotations
@@ -98,6 +104,7 @@ from .tools.analysis_tools import (
 )
 from .tools.documents import (
     get_document_list as _get_document_list,
+    get_latest_concall_ai_summary as _get_latest_concall_ai_summary,
     ask_company_research as _ask_company_research,
     search_market_commentary as _search_market_commentary,
 )
@@ -744,6 +751,8 @@ async def get_document_list(symbol: str) -> dict[str, Any]:
     List all available annual reports and earnings call transcripts for a company.
 
     Fetches from Screener.in company page and NSE API.
+    Includes each call's AI Summary URL. latest_ai_summary contains the
+    latest summary as plain text, not raw HTML.
 
     symbol: NSE/BSE symbol (e.g., "TCS", "INFY")
 
@@ -751,6 +760,37 @@ async def get_document_list(symbol: str) -> dict[str, Any]:
     Annual reports are de-duplicated per year (a PDF is preferred over a .zip).
     """
     return await _safe(_get_document_list)(symbol)
+
+
+@mcp.tool(annotations=_read_only("Get Latest Concall AI Summary"))
+async def get_latest_concall_ai_summary(symbol: str) -> dict[str, Any]:
+    """
+    Return only the latest earnings-call AI Summary for a company.
+
+    The result contains only `summary`, formatted as the original Markdown:
+    headings, horizontal rules, bullet lists, and bold text. It does not return
+    raw HTML or the full earnings-call document list.
+
+    symbol: NSE/BSE symbol (e.g., "CEAT", "TCS", "INFY")
+
+    Run `screener-mcp login` if Screener.in requires authentication.
+    """
+    return await _safe(_get_latest_concall_ai_summary)(symbol)
+
+
+@mcp.tool(annotations=_read_only("Get Concall Summary"))
+async def get_concall_summary(symbol: str) -> dict[str, Any]:
+    """
+    Fetch only the latest concall AI summary for a company.
+
+    Use this tool instead of get_full_analysis or get_document_list when the
+    request is specifically for the latest concall summary. It returns only
+    the Markdown summary field and does not download a transcript or fetch
+    annual reports, financial statements, peers, or announcements.
+
+    symbol: NSE/BSE symbol or company name (e.g., "CEAT", "TCS", "Tata Motors")
+    """
+    return await _safe(_get_latest_concall_ai_summary)(symbol)
 
 
 @mcp.tool(annotations=_read_only("Ask Company Research"))
@@ -1245,6 +1285,41 @@ def value_screen(min_roce: float = 15, max_pe: float = 20) -> str:
 # ─── Entry point ──────────────────────────────────────────────────────────────
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "login":
+        from .client import get_client, save_credentials
+
+        username = input("Screener.in email: ").strip()
+        password = getpass.getpass("Screener.in password: ")
+        if not username or not password:
+            raise SystemExit("Email and password are required.")
+        os.environ["SCREENER_USERNAME"] = username
+        os.environ["SCREENER_PASSWORD"] = password
+
+        async def login() -> bool:
+            client = await get_client()
+            return client.logged_in
+
+        if not asyncio.run(login()):
+            raise SystemExit("Screener.in login failed. Check your email and password.")
+        save_credentials(username, password)
+        print("Screener.in login saved successfully.")
+        return
+
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        parser = argparse.ArgumentParser(prog="screener-mcp serve")
+        parser.add_argument("--http", action="store_true", help="Serve over streamable HTTP")
+        parser.add_argument("--sse", action="store_true", help="Serve over legacy SSE")
+        parser.add_argument("--host", default=HTTP_HOST)
+        parser.add_argument("--port", type=int, default=HTTP_PORT)
+        args = parser.parse_args(sys.argv[2:])
+        if args.http:
+            mcp.run("streamable-http", host=args.host, port=args.port)
+            return
+        if args.sse:
+            mcp.run("sse", host=args.host, port=args.port)
+            return
+        raise SystemExit("Use --http or --sse with `screener-mcp serve`.")
+
     # MCP_TRANSPORT=streamable-http to run as a network server (for remote
     # MCP clients that need an HTTP server URL) instead of the default stdio
     # mode used by claude mcp add / local desktop clients.

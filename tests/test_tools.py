@@ -44,6 +44,8 @@ EXPECTED_TOOLS = {
     "screen_by_theme",
     # Document analysis (RAG)
     "get_document_list",
+    "get_latest_concall_ai_summary",
+    "get_concall_summary",
     "ask_company_research",
     "search_market_commentary",
     # Corporate events
